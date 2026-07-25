@@ -1,0 +1,361 @@
+// Appointer Console — Prisma schema (PRD §5).
+// Prisma 6 + PostgreSQL 17. Schema syncs at boot with `prisma db push`.
+//
+// Design constraint (PRD §5.8): this database holds NO patient data and NO tenant
+// secrets — business contacts and operational metadata only.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum Role {
+  OWNER
+  STAFF
+}
+
+enum ClinicStatus {
+  LEAD
+  INTAKE
+  PROVISIONING
+  PILOT
+  ACTIVE
+  PAUSED
+  CHURNED
+}
+
+enum Plan {
+  STARTER
+  PROFESSIONAL
+  MULTI_LOCATION
+  PILOT
+  NONE
+}
+
+/// Mirrors Stripe's own subscription-status vocabulary.
+enum SubscriptionStatus {
+  trialing
+  active
+  past_due
+  canceled
+  incomplete
+  unpaid
+  paused
+}
+
+enum BillingInterval {
+  month
+  year
+}
+
+enum HealthOutcome {
+  OK
+  LOCKED
+  DB_DOWN
+  HTTP_ERROR
+  UNREACHABLE
+}
+
+enum IncidentKind {
+  DOWN
+  DB_DOWN
+  LOCKED
+  CERT_EXPIRING
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Core domain
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// One row per customer, whether or not they are live yet. The central record.
+model Clinic {
+  id        String @id @default(cuid())
+  /// Must equal the tenant stack's CLINIC_ID (e.g. `corona`). The join key to
+  /// everything in the companion repo.
+  slug      String @unique
+
+  displayName String
+  legalName   String?
+
+  ownerName  String?
+  ownerEmail String?
+  ownerPhone String?
+
+  country  String?
+  timezone String?
+
+  domain    String?
+  /// Public /api/health URL. Defaulted from `domain`, editable. Null for a LEAD.
+  healthUrl String?
+
+  status ClinicStatus @default(LEAD)
+  plan   Plan         @default(NONE)
+
+  goLiveAt    DateTime?
+  churnedAt   DateTime?
+  churnReason String?
+
+  /// Sentry URLs, UptimeRobot monitor, healthchecks.io check, n8n webhook prefix,
+  /// Retell agent_id / llm_id, Coolify resource URL.
+  links Json @default("{}")
+
+  /// Skip polling for LEAD/CHURNED clinics.
+  monitoringEnabled Boolean @default(false)
+
+  // Denormalised from the poller so the dashboard is one query.
+  lastCheckAt         DateTime?
+  lastStatus          HealthOutcome?
+  consecutiveFailures Int            @default(0)
+
+  notes String?
+
+  // Soft delete (PRD §10.2: delete = OWNER, soft).
+  deletedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  subscription  Subscription?
+  invoices      Invoice[]
+  healthChecks  HealthCheck[]
+  incidents     Incident[]
+  checklist     ChecklistItem[]
+
+  @@index([status])
+  @@index([deletedAt])
+}
+
+/// A mirror of Stripe, never the source of truth. One current row per clinic.
+model Subscription {
+  id       String @id @default(cuid())
+  clinicId String @unique
+  clinic   Clinic @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  stripeCustomerId     String?
+  stripeSubscriptionId String?            @unique
+  stripePriceId        String?
+  plan                 Plan               @default(NONE)
+  status               SubscriptionStatus
+  interval             BillingInterval?
+  unitAmountCents      Int?
+  currency             String             @default("eur")
+  /// Annual normalised ÷ 12.
+  mrrCents             Int                @default(0)
+  currentPeriodEnd     DateTime?
+  cancelAtPeriodEnd    Boolean            @default(false)
+  trialEndsAt          DateTime?
+  syncedAt             DateTime           @default(now())
+
+  @@index([status])
+}
+
+/// Written from webhooks, read by the billing-exceptions lists.
+model Invoice {
+  id              String  @id @default(cuid())
+  stripeInvoiceId String  @unique
+  clinicId        String
+  clinic          Clinic  @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  amountDueCents  Int
+  amountPaidCents Int      @default(0)
+  currency        String   @default("eur")
+  status          String
+  hostedInvoiceUrl String?
+  periodStart     DateTime?
+  periodEnd       DateTime?
+  dueDate         DateTime?
+  paidAt          DateTime?
+  attemptCount    Int      @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@index([clinicId])
+  @@index([status])
+}
+
+/// Append-only time series, one row per clinic per poll. Retention 90 days.
+model HealthCheck {
+  id       String @id @default(cuid())
+  clinicId String
+  clinic   Clinic @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  checkedAt      DateTime      @default(now())
+  outcome        HealthOutcome
+  httpStatus     Int?
+  db             String?
+  encryption     String?
+  /// An unexpected fingerprint means the wrong DB was restored or the wrong key used.
+  keyFingerprint String?
+  latencyMs      Int?
+  error          String?
+
+  @@index([clinicId, checkedAt(sort: Desc)])
+}
+
+/// Exists so alerts fire once per outage, not once per poll.
+model Incident {
+  id       String       @id @default(cuid())
+  clinicId String
+  clinic   Clinic       @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  kind     IncidentKind
+
+  openedAt         DateTime      @default(now())
+  closedAt         DateTime?
+  lastOutcome      HealthOutcome?
+  notifiedAt       DateTime?
+  acknowledgedAt   DateTime?
+  acknowledgedById String?
+  acknowledgedBy   User?         @relation("IncidentAck", fields: [acknowledgedById], references: [id])
+  note             String?
+
+  @@index([clinicId, openedAt(sort: Desc)])
+  @@index([closedAt])
+}
+
+/// Per clinic, seeded from a template on creation (PRD §5.6).
+model ChecklistItem {
+  id       String @id @default(cuid())
+  clinicId String
+  clinic   Clinic @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  key          String
+  phase        Int
+  label        String
+  order        Int
+  blocksGoLive Boolean @default(false)
+  done         Boolean @default(false)
+  doneAt       DateTime?
+  doneById     String?
+  doneBy       User?    @relation("ChecklistDone", fields: [doneById], references: [id])
+  note         String?
+
+  @@unique([clinicId, key])
+  @@index([clinicId, order])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Ops / audit
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Written for every mutation. The only way to reconstruct "who changed this".
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String?
+  actor     User?    @relation(fields: [actorId], references: [id])
+  action    String
+  entity    String
+  entityId  String?
+  meta      Json     @default("{}")
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([createdAt(sort: Desc)])
+}
+
+/// Operator-editable configuration (PRD §6.7). One row per key; values override
+/// the corresponding environment variable at runtime so the console can be tuned
+/// without a redeploy. Never holds secrets.
+model Setting {
+  key         String   @id
+  value       Json
+  updatedAt   DateTime @updatedAt
+  updatedById String?
+  updatedBy   User?    @relation(fields: [updatedById], references: [id])
+}
+
+/// Stripe webhook idempotency: an event id already present is acknowledged and skipped.
+model StripeEvent {
+  id          String    @id
+  type        String
+  receivedAt  DateTime  @default(now())
+  processedAt DateTime?
+  error       String?
+
+  @@index([type])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// better-auth (with the `admin` plugin)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model User {
+  id            String    @id
+  name          String
+  email         String    @unique
+  emailVerified Boolean   @default(false)
+  image         String?
+
+  role       Role      @default(STAFF)
+  banned     Boolean   @default(false)
+  banReason  String?
+  banExpires DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sessions           Session[]
+  accounts           Account[]
+  auditLogs          AuditLog[]
+  acknowledgedIncidents Incident[]     @relation("IncidentAck")
+  completedChecklist    ChecklistItem[] @relation("ChecklistDone")
+  updatedSettings       Setting[]
+
+  @@map("user")
+}
+
+model Session {
+  id        String   @id
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+
+  impersonatedBy String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accountId             String
+  providerId            String
+  accessToken           String?
+  refreshToken          String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  idToken               String?
+  password              String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("verification")
+}

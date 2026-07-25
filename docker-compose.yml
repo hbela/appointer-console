@@ -1,0 +1,113 @@
+# Appointer Console — deployment stack (PRD §10.4).
+# Modelled on the companion repo: db + api + web + backup, with nginx in `web`
+# reverse-proxying /api. Only `web` gets a domain; Coolify terminates TLS.
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-appointer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-appointer_console}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-appointer} -d ${POSTGRES_DB:-appointer_console}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    # Not published: only the api and backup containers reach the database.
+    expose:
+      - "5432"
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      DATABASE_URL: postgresql://${POSTGRES_USER:-appointer}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-appointer_console}?schema=public
+
+      WEB_ORIGIN: ${WEB_ORIGIN:?WEB_ORIGIN is required}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:?BETTER_AUTH_URL is required}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?BETTER_AUTH_SECRET is required}
+      BOOTSTRAP_OWNER_EMAIL: ${BOOTSTRAP_OWNER_EMAIL:-}
+
+      SENTRY_DSN: ${SENTRY_DSN:-}
+
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+
+      HEALTH_POLL_MINUTES: ${HEALTH_POLL_MINUTES:-5}
+      HEALTH_RETENTION_DAYS: ${HEALTH_RETENTION_DAYS:-90}
+
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_PRICE_STARTER_MONTHLY: ${STRIPE_PRICE_STARTER_MONTHLY:-}
+      STRIPE_PRICE_STARTER_ANNUAL: ${STRIPE_PRICE_STARTER_ANNUAL:-}
+      STRIPE_PRICE_PROFESSIONAL_MONTHLY: ${STRIPE_PRICE_PROFESSIONAL_MONTHLY:-}
+      STRIPE_PRICE_PROFESSIONAL_ANNUAL: ${STRIPE_PRICE_PROFESSIONAL_ANNUAL:-}
+      STRIPE_PRICE_MULTI_LOCATION_MONTHLY: ${STRIPE_PRICE_MULTI_LOCATION_MONTHLY:-}
+      STRIPE_PRICE_MULTI_LOCATION_ANNUAL: ${STRIPE_PRICE_MULTI_LOCATION_ANNUAL:-}
+      STRIPE_PRICE_PILOT_MONTHLY: ${STRIPE_PRICE_PILOT_MONTHLY:-}
+      STRIPE_PRICE_SETUP_FEE: ${STRIPE_PRICE_SETUP_FEE:-}
+    expose:
+      - "3001"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3001/api/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        # Vite inlines this at build time — it is NOT a runtime variable.
+        VITE_SENTRY_DSN: ${VITE_SENTRY_DSN:-}
+    restart: unless-stopped
+    depends_on:
+      - api
+    # The only service Coolify exposes; give it the console.appointer.hu domain.
+    ports:
+      - "${WEB_PORT:-8080}:80"
+
+  backup:
+    build:
+      context: ./backup
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-appointer}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-appointer_console}
+      BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:?BACKUP_PASSPHRASE is required}
+      BACKUP_AT_HOUR_UTC: ${BACKUP_AT_HOUR_UTC:-2}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-30}
+      BACKUP_ON_START: ${BACKUP_ON_START:-false}
+      # Dead-man's switch: healthchecks.io alerts if a nightly run goes missing.
+      HEALTHCHECK_URL: ${BACKUP_HEALTHCHECK_URL:-}
+      STORAGE_BOX_HOST: ${STORAGE_BOX_HOST:-}
+      STORAGE_BOX_USER: ${STORAGE_BOX_USER:-}
+      STORAGE_BOX_PORT: ${STORAGE_BOX_PORT:-23}
+      STORAGE_BOX_PATH: ${STORAGE_BOX_PATH:-./backups/appointer-console}
+    volumes:
+      - backup-data:/backups
+      # SSH key for the Storage Box, mounted read-only.
+      - ${STORAGE_BOX_KEY_PATH:-./backup/keys}:/keys:ro
+
+volumes:
+  db-data:
+  backup-data:

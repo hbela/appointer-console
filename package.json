@@ -1,0 +1,30 @@
+{
+  "name": "appointer-console",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Internal operator console for the dental AI-receptionist fleet",
+  "packageManager": "pnpm@10.32.1",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "lint": "turbo run lint",
+    "check-types": "turbo run check-types",
+    "db:push": "pnpm --filter @appointer/api db:push",
+    "db:studio": "pnpm --filter @appointer/api db:studio"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.0",
+    "typescript": "^5.7.3"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "@prisma/client",
+      "@prisma/engines",
+      "prisma",
+      "esbuild"
+    ]
+  }
+}
